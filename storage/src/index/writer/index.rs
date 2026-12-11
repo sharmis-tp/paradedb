@@ -366,6 +366,19 @@ impl SerialIndexWriter {
         Ok(writer)
     }
 
+    /// Whether a partition of `estimated_rows` rows on this build writer can stream its full-
+    /// precision vector rows straight into its final segment.
+    pub fn supports_streamed_partition(&self, estimated_rows: usize) -> bool {
+        let settings = self.index.settings();
+        let ctid_ascending = IndexSortByField {
+            field: CTID_FIELD_NAME.to_string(),
+            order: Order::Asc,
+        };
+        VectorRowsWriter::field_for(&self.index).is_some()
+            && settings.sort_by_field.as_ref() == Some(&ctid_ascending)
+            && estimated_rows >= settings.vector_clustering_threshold()
+    }
+
     /// Starts a partition of `ctids` rows on a build writer that drains partitions, before its
     /// first document.
     ///
@@ -378,15 +391,10 @@ impl SerialIndexWriter {
             self.pending_segment.is_none(),
             "a partition starts before its first document"
         );
-        let settings = self.index.settings();
-        let ctid_ascending = IndexSortByField {
-            field: CTID_FIELD_NAME.to_string(),
-            order: Order::Asc,
-        };
-        let field = VectorRowsWriter::field_for(&self.index).filter(|_| {
-            settings.sort_by_field.as_ref() == Some(&ctid_ascending)
-                && ctids >= settings.vector_clustering_threshold()
-        });
+        let field = self
+            .supports_streamed_partition(ctids)
+            .then(|| VectorRowsWriter::field_for(&self.index))
+            .flatten();
         let build = self.build.as_mut().expect("writer must be an index build");
         build.streamed = field.map(|field| StreamedPartition {
             field,

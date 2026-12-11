@@ -25,6 +25,7 @@
 //! than the ring streams through it in pieces. A flag in the region's header tells every
 //! participant that a peer left before finishing, so no one waits on it forever.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -78,13 +79,15 @@ impl ShuffleLayout {
             .unwrap_or_default()
     }
 
-    /// The bytes of DSM the region takes: a line of slack to align it, its header, and a ring for
-    /// every ordered pair of participants.
+    /// The bytes of DSM the region takes: a line of slack to align it, its header, one watermark
+    /// line per participant, and a ring for every ordered pair of participants.
     pub(super) fn region_bytes(&self) -> usize {
         if self.ring_capacity == 0 {
             return 0;
         }
-        LINE + REGION_HEADER + self.max_participants.pow(2) * (RING_HEADER + self.ring_capacity)
+        LINE + REGION_HEADER
+            + self.max_participants * LINE
+            + self.max_participants.pow(2) * (RING_HEADER + self.ring_capacity)
     }
 }
 
@@ -95,8 +98,8 @@ pub(super) struct Shuffle {
     layout: ShuffleLayout,
 }
 
-// SAFETY: every participant maps the same region. The abort flag and the ring positions are
-// atomics, and a ring's bytes are written only by its producer, in the span its consumer has
+// SAFETY: every participant maps the same region. The abort flag, watermarks, and ring positions
+// are atomics, and a ring's bytes are written only by its producer, in the span its consumer has
 // released, and read only by its consumer, in the span its producer has published.
 unsafe impl Send for Shuffle {}
 unsafe impl Sync for Shuffle {}
@@ -111,7 +114,9 @@ impl Shuffle {
         let shuffle = unsafe { Self::attach(region, layout) };
         let participants = layout.max_participants;
         unsafe {
-            shuffle.base.write_bytes(0, REGION_HEADER);
+            shuffle
+                .base
+                .write_bytes(0, REGION_HEADER + participants * LINE);
             for src in 0..participants {
                 for dst in 0..participants {
                     shuffle.ring(src, dst).header.write_bytes(0, RING_HEADER);
@@ -152,8 +157,32 @@ impl Shuffle {
         self.aborted().store(1, Ordering::Release);
     }
 
+    /// Publishes that `participant` has written every row with `ctid <= watermark` into its
+    /// outgoing rings (or `u64::MAX` once its scan is done and its streams are closed).
+    pub(super) fn set_watermark(&self, participant: usize, watermark: u64) {
+        self.watermark_slot(participant)
+            .store(watermark, Ordering::Release);
+    }
+
+    pub(super) fn watermark(&self, participant: usize) -> u64 {
+        self.watermark_slot(participant).load(Ordering::Acquire)
+    }
+
+    pub(super) fn min_peer_watermark(&self, me: usize, participants: usize) -> u64 {
+        (0..participants)
+            .filter(|&p| p != me)
+            .map(|p| self.watermark(p))
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
     fn aborted(&self) -> &AtomicU8 {
         unsafe { &*self.base.cast::<AtomicU8>() }
+    }
+
+    fn watermark_slot(&self, participant: usize) -> &AtomicU64 {
+        debug_assert!(participant < self.layout.max_participants);
+        unsafe { &*self.base.add(REGION_HEADER + participant * LINE).cast() }
     }
 
     fn ring(&self, src: usize, dst: usize) -> Ring {
@@ -162,7 +191,8 @@ impl Shuffle {
             ring_capacity,
         } = self.layout;
         debug_assert!(src < max_participants && dst < max_participants);
-        let offset = REGION_HEADER + (src * max_participants + dst) * (RING_HEADER + ring_capacity);
+        let rings_base = REGION_HEADER + max_participants * LINE;
+        let offset = rings_base + (src * max_participants + dst) * (RING_HEADER + ring_capacity);
         Ring {
             header: unsafe { self.base.add(offset) },
             capacity: ring_capacity,
@@ -302,17 +332,24 @@ impl Outbox {
 
     /// Streams the message in flight into its ring. True once the ring holds all of it; false
     /// when the ring is full, for the caller to read its own inbox and flush again.
+    #[cfg(test)]
     pub(super) fn flush(&mut self) -> Result<bool, ShuffleError> {
+        self.flush_progress().map(|(done, _)| done)
+    }
+
+    /// Streams the message in flight into its ring, returning `(done, bytes_written)`.
+    pub(super) fn flush_progress(&mut self) -> Result<(bool, usize), ShuffleError> {
         let Some((dst, sent)) = self.in_flight else {
-            return Ok(true);
+            return Ok((true, 0));
         };
         if self.shuffle.is_aborted() {
             return Err(ShuffleError::Aborted);
         }
-        let sent = sent + self.shuffle.ring(self.me, dst).write(&self.frame[sent..]);
+        let wrote = self.shuffle.ring(self.me, dst).write(&self.frame[sent..]);
+        let sent = sent + wrote;
         let done = sent == self.frame.len();
         self.in_flight = (!done).then_some((dst, sent));
-        Ok(done)
+        Ok((done, wrote))
     }
 
     /// Ends this participant's stream to every peer.
@@ -435,6 +472,57 @@ impl Inbox {
         Ok(None)
     }
 
+    /// Drains every whole message currently published by `src` into `out`, freeing ring room
+    /// immediately. Returns how many messages were appended.
+    pub(super) fn drain_from(
+        &mut self,
+        src: usize,
+        out: &mut VecDeque<Routed>,
+    ) -> Result<usize, ShuffleError> {
+        if self.shuffle.is_aborted() {
+            return Err(ShuffleError::Aborted);
+        }
+        if src == self.me {
+            return Ok(0);
+        }
+        let stream = &mut self.streams[src];
+        if stream.open {
+            stream.compact();
+            stream.open = !self.shuffle.ring(src, self.me).read_into(&mut stream.bytes);
+        }
+        let mut count = 0;
+        while let Some(routed) = stream.take()? {
+            out.push_back(routed);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Drains every whole message currently published by every peer into its queue.
+    pub(super) fn drain_all(
+        &mut self,
+        queues: &mut [VecDeque<Routed>],
+    ) -> Result<usize, ShuffleError> {
+        if self.shuffle.is_aborted() {
+            return Err(ShuffleError::Aborted);
+        }
+        let mut total = 0;
+        for (src, queue) in queues.iter_mut().enumerate().take(self.streams.len()) {
+            if src != self.me {
+                total += self.drain_from(src, queue)?;
+            }
+        }
+        Ok(total)
+    }
+
+    pub(super) fn is_src_done(&self, src: usize) -> bool {
+        self.streams[src].is_done()
+    }
+
+    pub(super) fn shuffle(&self) -> Shuffle {
+        self.shuffle
+    }
+
     /// Whether every peer closed its stream and every message on it was taken.
     pub(super) fn is_finished(&self) -> bool {
         self.streams.iter().all(Stream::is_done)
@@ -446,6 +534,131 @@ impl Drop for Inbox {
         if !self.is_finished() {
             self.shuffle.mark_aborted();
         }
+    }
+}
+
+/// K-way merges strictly-ascending `ctid` streams from all `participants` (remote peers via
+/// [`Inbox`] plus this participant's own local rows), emitting rows only once every source is
+/// known to have no smaller `ctid` remaining.
+pub(super) struct OrderedMerge {
+    me: usize,
+    queues: Vec<VecDeque<Routed>>,
+    self_published_ctid: u64,
+}
+
+impl OrderedMerge {
+    pub(super) fn new(me: usize, participants: usize) -> Self {
+        Self {
+            me,
+            queues: (0..participants).map(|_| VecDeque::new()).collect(),
+            self_published_ctid: 0,
+        }
+    }
+
+    pub(super) fn push_local(&mut self, routed: Routed) {
+        self.queues[self.me].push_back(routed);
+    }
+
+    /// Publishes that this participant has queued/sent every row with `ctid <= watermark`.
+    pub(super) fn advance_self(&mut self, shuffle: Option<Shuffle>, watermark: u64) {
+        if watermark > self.self_published_ctid {
+            self.self_published_ctid = watermark;
+            if let Some(shuffle) = shuffle {
+                shuffle.set_watermark(self.me, watermark);
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.queues.iter().all(VecDeque::is_empty)
+    }
+
+    /// Drains all currently available rows from `inbox` into per-source queues (always freeing
+    /// ring space) and appends every row guaranteed to be in globally ascending `ctid` order to
+    /// `ready`. Returns `(ring_messages_drained, rows_emitted)`.
+    pub(super) fn drain_ready(
+        &mut self,
+        mut inbox: Option<&mut Inbox>,
+        ready: &mut Vec<Routed>,
+    ) -> Result<(usize, usize), ShuffleError> {
+        let mut drained = 0;
+        if let Some(inbox) = inbox.as_deref_mut() {
+            drained = inbox.drain_all(&mut self.queues)?;
+        }
+
+        let mut empty_bound = u64::MAX;
+        for src in 0..self.queues.len() {
+            if self.queues[src].is_empty() {
+                let bound = Self::empty_source_bound(
+                    src,
+                    self.me,
+                    self.self_published_ctid,
+                    inbox.as_deref_mut(),
+                    &mut self.queues[src],
+                    &mut drained,
+                )?;
+                empty_bound = empty_bound.min(bound);
+            }
+        }
+
+        let mut emitted = 0;
+        loop {
+            let best = self
+                .queues
+                .iter()
+                .enumerate()
+                .filter_map(|(src, q)| q.front().map(|r| (r.ctid, src)))
+                .min_by_key(|&(ctid, _)| ctid);
+            let Some((ctid, best_src)) = best else {
+                break;
+            };
+            if ctid > empty_bound {
+                break;
+            }
+            let routed = self.queues[best_src].pop_front().unwrap();
+            ready.push(routed);
+            emitted += 1;
+            if self.queues[best_src].is_empty() {
+                let bound = Self::empty_source_bound(
+                    best_src,
+                    self.me,
+                    self.self_published_ctid,
+                    inbox.as_deref_mut(),
+                    &mut self.queues[best_src],
+                    &mut drained,
+                )?;
+                empty_bound = empty_bound.min(bound);
+            }
+        }
+        Ok((drained, emitted))
+    }
+
+    fn empty_source_bound(
+        src: usize,
+        me: usize,
+        self_published_ctid: u64,
+        inbox: Option<&mut Inbox>,
+        queue: &mut VecDeque<Routed>,
+        drained: &mut usize,
+    ) -> Result<u64, ShuffleError> {
+        if src == me {
+            return Ok(self_published_ctid);
+        }
+        let Some(inbox) = inbox else {
+            return Ok(u64::MAX);
+        };
+        if inbox.is_src_done(src) {
+            return Ok(u64::MAX);
+        }
+        // Acquire watermark BEFORE checking the ring: any row <= wm was published to the ring
+        // with Release before wm was stored with Release, so drain_from must see it if it exists.
+        let wm = inbox.shuffle().watermark(src);
+        let n = inbox.drain_from(src, queue)?;
+        *drained += n;
+        if !queue.is_empty() || inbox.is_src_done(src) {
+            return Ok(u64::MAX);
+        }
+        Ok(wm)
     }
 }
 
@@ -1117,6 +1330,133 @@ mod unit_tests {
             assert!(seen.insert((src, seq)), "row {seq} of {src} arrived twice");
         }
         assert_eq!(seen.len(), PARTICIPANTS * ROWS, "every row arrives");
+        assert!(!shuffle.is_aborted());
+    }
+
+    #[test]
+    fn sixteen_participants_ordered_merge_strictly_ascending_ctids() {
+        use std::sync::atomic::AtomicU32;
+        const PARTICIPANTS: usize = 16;
+        const TOTAL_BLOCKS: u32 = 512;
+        const CHUNK_BLOCKS: u32 = 4;
+        const ROWS_PER_BLOCK: u32 = 12;
+        const MAX_BLOCK_LEAD: u32 = 64;
+        const RING_CAPACITY: usize = 4096;
+
+        let (_region, shuffle) = region(PARTICIPANTS, RING_CAPACITY);
+        let next_block = AtomicU32::new(0);
+        let deadline = Instant::now() + Duration::from_secs(120);
+
+        let received_counts: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..PARTICIPANTS)
+                .map(|me| {
+                    let next_block = &next_block;
+                    scope.spawn(move || {
+                        let mut outbox = Outbox::new(shuffle, me, PARTICIPANTS);
+                        let mut inbox = Inbox::new(shuffle, me, PARTICIPANTS);
+                        let mut merge = OrderedMerge::new(me, PARTICIPANTS);
+                        let mut ready = Vec::new();
+                        let mut last_ctid: Option<u64> = None;
+                        let mut emitted_count = 0usize;
+                        let mut rng = StdRng::seed_from_u64(0x9e37_79b9 ^ me as u64);
+
+                        let mut flush_ready = |merge: &mut OrderedMerge, inbox: &mut Inbox| {
+                            let (drained, _) = merge.drain_ready(Some(inbox), &mut ready).unwrap();
+                            for routed in ready.drain(..) {
+                                assert_eq!(routed.partition, me);
+                                if let Some(prev) = last_ctid {
+                                    assert!(
+                                        routed.ctid > prev,
+                                        "participant {me}: ctid {} followed {}",
+                                        routed.ctid,
+                                        prev
+                                    );
+                                }
+                                last_ctid = Some(routed.ctid);
+                                emitted_count += 1;
+                            }
+                            drained
+                        };
+
+                        loop {
+                            let start = next_block.fetch_add(CHUNK_BLOCKS, Ordering::Relaxed);
+                            if start >= TOTAL_BLOCKS {
+                                break;
+                            }
+                            let end = (start + CHUNK_BLOCKS).min(TOTAL_BLOCKS);
+                            // Backpressure while ahead of a slower peer (the slowest participant
+                            // never pauses, so deadlock is impossible).
+                            loop {
+                                let peer_min = shuffle.min_peer_watermark(me, PARTICIPANTS);
+                                let my_wm = shuffle.watermark(me);
+                                let min_blk = (peer_min >> 16) as u32;
+                                if peer_min >= my_wm
+                                    || start.saturating_sub(min_blk) <= MAX_BLOCK_LEAD
+                                {
+                                    break;
+                                }
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "participant {me} backpressure deadlock"
+                                );
+                                if flush_ready(&mut merge, &mut inbox) == 0 {
+                                    std::thread::yield_now();
+                                }
+                            }
+                            for blk in start..end {
+                                // Skip some blocks completely to exercise empty-block watermark advance.
+                                if blk % 13 != 0 {
+                                    for off in 1..=ROWS_PER_BLOCK {
+                                        let ctid = ((blk as u64) << 16) | off as u64;
+                                        let dst = rng.random_range(0..PARTICIPANTS);
+                                        let doc = payload_doc(me, ctid as usize, 64);
+                                        if dst == me {
+                                            merge.push_local(Routed {
+                                                partition: dst,
+                                                ctid,
+                                                doc,
+                                            });
+                                        } else {
+                                            outbox.stage(dst, dst as u16, ctid, &doc);
+                                            while !outbox.flush().unwrap() {
+                                                assert!(
+                                                    Instant::now() < deadline,
+                                                    "participant {me} stuck sending"
+                                                );
+                                                if flush_ready(&mut merge, &mut inbox) == 0 {
+                                                    std::thread::yield_now();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let blk_end_ctid = (((blk + 1) as u64) << 16) - 1;
+                                merge.advance_self(Some(shuffle), blk_end_ctid);
+                                flush_ready(&mut merge, &mut inbox);
+                            }
+                        }
+
+                        outbox.close();
+                        merge.advance_self(Some(shuffle), u64::MAX);
+                        while !inbox.is_finished() || !merge.is_empty() {
+                            assert!(
+                                Instant::now() < deadline,
+                                "participant {me} stuck finishing"
+                            );
+                            if flush_ready(&mut merge, &mut inbox) == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                        emitted_count
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let expected_blocks = (0..TOTAL_BLOCKS).filter(|b| b % 13 != 0).count();
+        let expected_total = expected_blocks * ROWS_PER_BLOCK as usize;
+        assert_eq!(received_counts.iter().sum::<usize>(), expected_total);
         assert!(!shuffle.is_aborted());
     }
 }
