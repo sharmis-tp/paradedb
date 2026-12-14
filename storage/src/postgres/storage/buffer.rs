@@ -1159,6 +1159,92 @@ impl BufferManager {
         }
     }
 
+    /// Acquire an exclusively-locked buffer with `XlogStyle::Unlogged`.
+    ///
+    /// Intended for callers (such as [`crate::postgres::storage::LinkedBytesListWriter`]) that
+    /// emit batched `XLOG_FPI` WAL records explicitly via `log_newpage_buffers`.
+    pub(crate) fn get_buffer_mut_unlogged(&mut self, blockno: pg_sys::BlockNumber) -> BufferMut {
+        let pg_buffer = self
+            .rbufacc
+            .get_buffer(blockno, Some(pg_sys::BUFFER_LOCK_EXCLUSIVE));
+
+        block_tracker::track!(Write, blockno);
+        BufferMut {
+            style: XlogStyle::Unlogged,
+            dirty: false,
+            inner: Buffer::new(pg_buffer),
+        }
+    }
+
+    /// Allocate a single new buffer (from FSM or relation extension) with `XlogStyle::Unlogged`.
+    ///
+    /// Intended for callers that emit batched `XLOG_FPI` WAL records explicitly via
+    /// `log_newpage_buffers`.
+    #[must_use]
+    pub(crate) fn new_buffer_unlogged(&mut self) -> BufferMut {
+        let pg_buffer = self
+            .fsm()
+            .pop(self)
+            .map(|blockno| {
+                block_tracker::track!(Write, blockno);
+                self.rbufacc.get_buffer_extended(
+                    blockno,
+                    std::ptr::null_mut(),
+                    pg_sys::ReadBufferMode::RBM_ZERO_AND_LOCK,
+                    None,
+                )
+            })
+            .unwrap_or_else(|| {
+                #[allow(clippy::let_and_return)]
+                let pg_buffer = self.rbufacc.new_buffer();
+                block_tracker::track!(Write, unsafe { pg_sys::BufferGetBlockNumber(pg_buffer) });
+                pg_buffer
+            });
+
+        BufferMut {
+            style: XlogStyle::Unlogged,
+            dirty: false,
+            inner: Buffer::new(pg_buffer),
+        }
+    }
+
+    /// Eagerly allocate up to `MAX_BUFFERS_TO_EXTEND_BY` new buffers (draining FSM and performing
+    /// any bulk relation extension upfront before returning), yielding them as exclusively-locked
+    /// `XlogStyle::Unlogged` [`BufferMut`]s.
+    ///
+    /// Because FSM draining and relation extension complete before this returns, the caller can
+    /// safely hold other page locks while iterating the returned batch to build batched
+    /// `XLOG_FPI` WAL records.
+    pub(crate) fn new_buffers_unlogged(&mut self, npages: usize) -> UnloggedBufferBatch {
+        assert!(
+            npages <= crate::postgres::storage::MAX_BUFFERS_TO_EXTEND_BY,
+            "new_buffers_unlogged: npages={npages} exceeds MAX_BUFFERS_TO_EXTEND_BY"
+        );
+        if npages == 0 {
+            return UnloggedBufferBatch {
+                rbufacc: self.rbufacc.clone(),
+                fsm_blocknos: Vec::new().into_iter(),
+                extended: [pg_sys::InvalidBuffer as pg_sys::Buffer;
+                    crate::postgres::storage::MAX_BUFFERS_TO_EXTEND_BY],
+                extended_pos: 0,
+                extended_len: 0,
+                owner: crate::postgres::resowner::ResourceOwnerStamp::current(),
+            };
+        }
+
+        let fsm_vec: Vec<pg_sys::BlockNumber> = self.fsm().drain(self, npages).collect();
+        let remaining = npages - fsm_vec.len();
+        let (extended, extended_len) = self.rbufacc.bulk_extend_pinned(remaining);
+        UnloggedBufferBatch {
+            rbufacc: self.rbufacc.clone(),
+            fsm_blocknos: fsm_vec.into_iter(),
+            extended,
+            extended_pos: 0,
+            extended_len,
+            owner: crate::postgres::resowner::ResourceOwnerStamp::current(),
+        }
+    }
+
     /// Like [`Self::get_buffer_mut`] but bounded by `timeout`. Pins the buffer
     /// and then polls `ConditionalLockBuffer` until either the EXCLUSIVE lock
     /// is granted or the deadline passes. On timeout the pin is released and
@@ -1297,6 +1383,63 @@ impl BufferManager {
 
     pub fn is_create_index(&self) -> bool {
         self.rbufacc.rel().is_create_index()
+    }
+}
+
+/// Pre-allocated batch of `XlogStyle::Unlogged` buffers whose FSM drain and bulk relation
+/// extension completed upfront before any buffer locks were acquired.
+pub(crate) struct UnloggedBufferBatch {
+    rbufacc: RelationBufferAccess,
+    fsm_blocknos: std::vec::IntoIter<pg_sys::BlockNumber>,
+    extended: [pg_sys::Buffer; crate::postgres::storage::MAX_BUFFERS_TO_EXTEND_BY],
+    extended_pos: usize,
+    extended_len: usize,
+    owner: crate::postgres::resowner::ResourceOwnerStamp,
+}
+
+crate::impl_safe_drop!(UnloggedBufferBatch, |self| {
+    let owner = self.owner;
+    owner.run_if_live(|| unsafe {
+        for &pg_buffer in &self.extended[self.extended_pos..self.extended_len] {
+            pg_sys::ReleaseBuffer(pg_buffer);
+        }
+    });
+});
+
+impl Iterator for UnloggedBufferBatch {
+    type Item = BufferMut;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(blockno) = self.fsm_blocknos.next() {
+            block_tracker::track!(Write, blockno);
+            let pg_buffer = self.rbufacc.get_buffer_extended(
+                blockno,
+                std::ptr::null_mut(),
+                pg_sys::ReadBufferMode::RBM_ZERO_AND_LOCK,
+                None,
+            );
+            return Some(BufferMut {
+                style: XlogStyle::Unlogged,
+                dirty: false,
+                inner: Buffer::new(pg_buffer),
+            });
+        }
+
+        if self.extended_pos < self.extended_len {
+            let pg_buffer = self.extended[self.extended_pos];
+            self.extended_pos += 1;
+            unsafe {
+                pg_sys::LockBuffer(pg_buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
+            }
+            block_tracker::track!(Write, unsafe { pg_sys::BufferGetBlockNumber(pg_buffer) });
+            return Some(BufferMut {
+                style: XlogStyle::Unlogged,
+                dirty: false,
+                inner: Buffer::new(pg_buffer),
+            });
+        }
+
+        None
     }
 }
 

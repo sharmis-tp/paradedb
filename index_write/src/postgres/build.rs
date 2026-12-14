@@ -128,13 +128,9 @@ pub extern "C-unwind" fn ambuild(
     let mut index_relation = unsafe { PgSearchRelation::from_pg(indexrel) };
     index_relation.set_is_create_index();
 
-    // Capture the relation's inherent WAL-needed flag before suppressing WAL during build.
-    let needs_wal = index_relation.need_wal();
-
-    // Do not emit WAL records inside the tuple insertion/page building loop.
-    // Instead, log all pages to the WAL at the end of the build via log_newpage_range.
-    index_relation.set_need_wal(false);
-
+    // WAL is emitted inline during the build (batched 32-page XLOG_FPI records for segment
+    // components while pages are still pinned and hot in shared_buffers), avoiding a
+    // single-threaded end-of-build log_newpage_range pass over evicted index pages.
     unsafe {
         build_empty(&index_relation);
     }
@@ -154,26 +150,6 @@ pub extern "C-unwind" fn ambuild(
     let heap_tuples = build.reltuples();
 
     build.leader.enter(BuildPhase::Finalizing);
-    pgrx::debug1!("build_index: flushing buffers");
-
-    // At the conclusion of the build, log all pages to the WAL if required.
-    if needs_wal {
-        let nblocks = unsafe {
-            pg_sys::RelationGetNumberOfBlocksInFork(indexrel, pg_sys::ForkNumber::MAIN_FORKNUM)
-        };
-
-        pgrx::debug1!(
-            "{heap_tuples} rows indexed.  Sending the newly created index to the WAL, totaling {nblocks} blocks, or about {} bytes",
-            nblocks as usize * pg_sys::BLCKSZ as usize
-        );
-
-        unsafe {
-            pg_sys::log_newpage_range(indexrel, pg_sys::ForkNumber::MAIN_FORKNUM, 0, nblocks, true)
-        };
-    }
-
-    // `emit_init_record` checks `need_wal`; restore the flag suppressed above.
-    index_relation.set_need_wal(needs_wal);
     custom_rmgr::emit_init_record(&index_relation);
     build.finish(index_relation.name()).report();
 

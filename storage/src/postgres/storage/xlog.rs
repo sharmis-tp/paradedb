@@ -21,6 +21,10 @@ use crate::postgres::storage::buffer::BufferMut;
 use pgrx::pg_sys;
 use std::ptr::NonNull;
 
+/// Maximum number of full-page images packed into a single `XLOG_FPI` WAL record,
+/// matching PostgreSQL's `log_newpage_range`.
+pub const XLOG_FPI_BATCH_SIZE: usize = pg_sys::XLR_MAX_BLOCK_ID as usize;
+
 #[derive(Debug, Copy, Clone, Default)]
 #[repr(i32)]
 pub enum XlogFlag {
@@ -136,6 +140,76 @@ pub unsafe fn finish_xlog(buffer: &mut BufferMut) {
             }
         }
     }
+}
+
+#[inline]
+unsafe fn page_set_lsn(pg_page: pg_sys::Page, lsn: pg_sys::XLogRecPtr) {
+    #[cfg(feature = "pg15")]
+    {
+        let header = &mut *(pg_page as *mut pg_sys::PageHeaderData);
+        header.pd_lsn = pg_sys::PageXLogRecPtr {
+            xlogid: (lsn >> 32) as u32,
+            xrecoff: lsn as u32,
+        };
+    }
+    #[cfg(not(feature = "pg15"))]
+    {
+        pg_sys::PageSetLSN(pg_page, lsn);
+    }
+}
+
+/// Emit batched `XLOG_FPI` WAL records (up to [`XLOG_FPI_BATCH_SIZE`] = 32 pages per record) for
+/// exclusively-locked, `XlogStyle::Unlogged` buffers that have already been modified, then unlock
+/// and release every buffer in `buffers`.
+///
+/// Mirrors PostgreSQL's `log_newpage_range`, but logs pages while they are still pinned and hot in
+/// `shared_buffers` instead of re-reading them from disk at the end of a build.
+///
+/// # Safety
+/// Every buffer in `buffers` must be pinned, exclusively locked, initialized with `PageInit`
+/// (standard page layout), and constructed with `XlogStyle::Unlogged`. Must be called outside a
+/// PostgreSQL critical section.
+pub unsafe fn log_newpage_buffers(rel: &PgSearchRelation, buffers: &mut Vec<BufferMut>) {
+    if buffers.is_empty() {
+        return;
+    }
+
+    if rel.need_wal() {
+        debug_assert!(
+            pg_sys::XLogInsertAllowed(),
+            "log_newpage_buffers: xlog insert is not allowed"
+        );
+        let flags = (pg_sys::REGBUF_FORCE_IMAGE | pg_sys::REGBUF_STANDARD) as u8;
+        for chunk in buffers.chunks_mut(XLOG_FPI_BATCH_SIZE) {
+            // Must run outside the critical section because it may repalloc xloginsert state.
+            pg_sys::XLogEnsureRecordSpace((chunk.len() - 1) as _, 0);
+            pg_sys::CritSectionCount += 1;
+            pg_sys::XLogBeginInsert();
+            for (i, buf) in chunk.iter().enumerate() {
+                debug_assert!(
+                    matches!(buf.style, XlogStyle::Unlogged),
+                    "log_newpage_buffers requires XlogStyle::Unlogged buffers"
+                );
+                pg_sys::MarkBufferDirty(buf.inner.pg_buffer);
+                pg_sys::XLogRegisterBuffer(i as u8, buf.inner.pg_buffer, flags);
+            }
+            let recptr = pg_sys::XLogInsert(
+                pg_sys::RmgrIds::RM_XLOG_ID as pg_sys::RmgrId,
+                pg_sys::XLOG_FPI as u8,
+            );
+            for buf in chunk.iter_mut() {
+                let pg_page = pgrx::BufferGetPage!(buf.inner.pg_buffer).get();
+                page_set_lsn(pg_page, recptr);
+                // Already marked dirty and logged; Drop only needs UnlockReleaseBuffer.
+                buf.dirty = false;
+            }
+            pg_sys::CritSectionCount -= 1;
+        }
+    }
+
+    // Drop every buffer in the batch (when !need_wal(), Drop calls MarkBufferDirty +
+    // UnlockReleaseBuffer; when need_wal(), dirty is false so Drop calls UnlockReleaseBuffer).
+    buffers.clear();
 }
 
 /// Log a snapshot conflict before publishing index contents that omit dead heap versions.

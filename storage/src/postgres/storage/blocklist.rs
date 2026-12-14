@@ -89,6 +89,7 @@ pub mod builder {
     use crate::postgres::storage::block::BM25PageSpecialData;
     use crate::postgres::storage::blocklist::ChunkStyleTag;
     use crate::postgres::storage::buffer::BufferManager;
+    use crate::postgres::storage::xlog::{XLOG_FPI_BATCH_SIZE, log_newpage_buffers};
     use bitpacking::{BitPacker, BitPacker1x, BitPacker4x, BitPacker8x};
     use pgrx::pg_sys;
     use std::fmt::{Debug, Formatter};
@@ -304,7 +305,9 @@ pub mod builder {
 
             let mut chunks = std::mem::take(&mut self.chunks).into_iter();
             let mut chunk = chunks.next()?;
-            let mut block = bman.new_buffer();
+            let rel = bman.buffer_access().rel().clone();
+            let mut pending_wal = Vec::with_capacity(XLOG_FPI_BATCH_SIZE);
+            let mut block = bman.new_buffer_unlogged();
             block.init_page();
 
             let starting_blockno = block.number();
@@ -332,7 +335,7 @@ pub mod builder {
                 } else {
                     pgrx::check_for_interrupts();
                     // this chunk doesn't fit on this page, so allocate another page
-                    let mut next_block = bman.new_buffer();
+                    let mut next_block = bman.new_buffer_unlogged();
                     next_block.init_page();
 
                     // and link it to this one
@@ -341,13 +344,24 @@ pub mod builder {
                         start: ordinal,
                         address: next_block.number(),
                     });
+                    drop(page);
+
+                    pending_wal.push(block);
+                    if pending_wal.len() == XLOG_FPI_BATCH_SIZE {
+                        unsafe {
+                            log_newpage_buffers(&rel, &mut pending_wal);
+                        }
+                    }
 
                     // and loop back around to write this chunk to the new page
                     block = next_block;
                 }
             }
 
-            drop(block);
+            pending_wal.push(block);
+            unsafe {
+                log_newpage_buffers(&rel, &mut pending_wal);
+            }
             let (directory, overflow) = Directory::build(bman, entries);
             Some((starting_blockno, directory, overflow))
         }
