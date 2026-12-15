@@ -148,6 +148,8 @@ Three readings matter for tuning:
 | `recall` above `0` with `budget=0` | Adaptive probing ended the search before the budget was spent. Raising `paradedb.vector_cluster_max_probe` does not change such a query. To read further, turn off `paradedb.vector_adaptive_probing`. |
 | A large `flat` count               | Much of the work went to vectors that are not clustered. The probe setting does not change that cost. See [Vector Indexes](/operate/performance-tuning/vector-indexes#writes-and-merges).              |
 
+When you share a plan with us, run it with `EXPLAIN (ANALYZE, SETTINGS)`. The `Settings` line then lists every `paradedb.*` setting that changes how the query plans or runs and differs from its default, such as `paradedb.max_scan_levels` or `paradedb.vector_adaptive_probing`.
+
 `Stop: recall=` is a count of early stops, not a measured recall.
 
 ## Inspecting an Index
