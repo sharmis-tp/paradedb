@@ -1614,7 +1614,9 @@ impl SearchIndexReader {
         )
     }
 
-    fn is_candidate(&self, ord: SegmentOrdinal) -> bool {
+    /// Whether this reader searches segment `ord` at all: the segment holds documents, and the
+    /// reader's query cannot be ruled out from the segment's statistics. Cached per segment.
+    pub(crate) fn is_candidate(&self, ord: SegmentOrdinal) -> bool {
         *self.candidate_segments[ord as usize].get_or_init(|| {
             self.segment_num_docs(self.searcher.segment_reader(ord)) > 0
                 && self
@@ -1866,6 +1868,10 @@ impl SearchIndexReader {
         self.total_docs
     }
 
+    fn segment_count(&self) -> usize {
+        self.searcher.segment_readers().len()
+    }
+
     fn non_empty_segment_count(&self) -> usize {
         self.searcher
             .segment_readers()
@@ -1878,7 +1884,6 @@ impl SearchIndexReader {
         &self,
         candidates: &[(SegmentOrdinal, &SegmentReader)],
     ) -> SegmentPruningEstimate {
-        let non_empty_segments = self.non_empty_segment_count();
         let candidate_segments = candidates.len();
         let candidate_docs = if self.pruning_query.is_none() {
             self.total_docs
@@ -1890,7 +1895,9 @@ impl SearchIndexReader {
         };
         SegmentPruningEstimate {
             candidate_segments,
-            pruned_segments: non_empty_segments.saturating_sub(candidate_segments),
+            // Empty segments are never searched, so they count as pruned, the same as in
+            // `segments_for_partition`.
+            pruned_segments: self.segment_count().saturating_sub(candidate_segments),
             candidate_docs,
         }
     }
@@ -1904,9 +1911,10 @@ impl SearchIndexReader {
     pub fn segment_pruning_estimate(&self) -> SegmentPruningEstimate {
         *self.pruning_estimate.get_or_init(|| {
             if self.pruning_query.is_none() {
+                let candidate_segments = self.non_empty_segment_count();
                 SegmentPruningEstimate {
-                    candidate_segments: self.non_empty_segment_count(),
-                    pruned_segments: 0,
+                    candidate_segments,
+                    pruned_segments: self.segment_count() - candidate_segments,
                     candidate_docs: self.total_docs,
                 }
             } else {
@@ -6548,6 +6556,16 @@ mod tests {
         };
         let partition_segments = segments_for_partition(&reader, &partitioning, 0);
         assert!(!partition_segments.partially_included.is_empty());
+        // The query rules out the immutable segment inside this partition's range: it is counted
+        // as pruned, and the three lists still name every segment of the view.
+        let query_pruned = segments_for_partition(&impossible, &partitioning, 0);
+        assert!(query_pruned.included.is_empty());
+        assert_eq!(query_pruned.partially_included, vec![mutable_id]);
+        assert_eq!(
+            query_pruned.pruned.len(),
+            impossible.segment_ids().len() - 1
+        );
+        assert!(query_pruned.covers_view(&impossible));
         let bounds = range_query("id", 1, 10);
         let matching = open_snapshot_reader(&index_rel, bounds.clone(), false);
         assert_eq!(
