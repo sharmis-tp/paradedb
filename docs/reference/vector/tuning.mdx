@@ -150,6 +150,8 @@ Three readings matter for tuning:
 
 `Stop: recall=` is a count of early stops, not a measured recall.
 
+When you share a plan with us, run it with `EXPLAIN (ANALYZE, SETTINGS)`. The `Settings` line lists every `paradedb.*` setting that changes how the query runs, such as `paradedb.vector_cluster_max_probe` or `paradedb.vector_adaptive_probing`, whenever it differs from its default.
+
 ## Inspecting an Index
 
 `pdb.vector_info` shows how an index's vectors are stored:

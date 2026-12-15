@@ -526,7 +526,7 @@ pub fn init() {
         c"Applies when the internal probe-work budget is at least 100. May stop probing early after competitive-candidate admission decays. Threshold pruning remains enabled independently.",
         &VECTOR_ADAPTIVE_PROBING,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     // Note that Postgres is very specific about the naming convention of variables.
     // They must be namespaced... we use 'paradedb.<variable>' below.
@@ -537,7 +537,7 @@ pub fn init() {
         c"When a JoinScan or AggregateScan query would exceed work_mem, spill sorts and aggregates (and the join operators DataFusion can spill) to a BufFile-backed temp file and complete the query, instead of returning a work_mem-exceeded error",
         &SPILL_TO_DISK,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -546,7 +546,7 @@ pub fn init() {
         c"Enable ParadeDB's custom scan, which replaces table scans with ParadeDB index scans in cases where beneficial",
         &ENABLE_CUSTOM_SCAN,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -557,7 +557,7 @@ pub fn init() {
         1,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -568,7 +568,7 @@ pub fn init() {
         1,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -577,7 +577,7 @@ pub fn init() {
         c"Enable ParadeDB's custom aggregate scan, which replaces row-based aggregates with column-based aggregates where beneficial",
         &ENABLE_AGGREGATE_CUSTOM_SCAN,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -586,7 +586,7 @@ pub fn init() {
         c"Disable to read ordinary postings without rebuilding the index",
         &ENABLE_BITMAP_POSTINGS,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -595,7 +595,7 @@ pub fn init() {
         c"When enabled (default), a ParadeDB scan whose query carries heap-filter predicates covered by another index (btree, GiST, GIN) builds that index's bitmap and prunes documents against it before touching the heap.",
         &ENABLE_BITMAP_INTERSECTION,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -604,7 +604,7 @@ pub fn init() {
         c"When disabled, fetch each matching document's CTID and use per-row visibility checks",
         &ENABLE_VISIBILITY_MAP_SHORTCUTS,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -613,7 +613,7 @@ pub fn init() {
         c"When disabled, queries do not prune segments via .stats or .fast bounds during planning or execution",
         &ENABLE_SEGMENT_PRUNING,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     unsafe {
@@ -639,7 +639,7 @@ pub fn init() {
         c"'auto' selects per segment; 'wand' or 'maxscore' overrides the automatic cutoffs for eligible score-ordered top-k disjunctions. Other query paths are unchanged.",
         &DISJUNCTION_PRUNING,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -648,7 +648,7 @@ pub fn init() {
         c"Enable ParadeDB's join custom scan, which pushes eligible joins down into the ParadeDB executor. Default is true.",
         &ENABLE_JOIN_CUSTOM_SCAN,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -657,7 +657,7 @@ pub fn init() {
         c"When enabled, MPP inner joins co-partition or align streams using split points from partition_by indexes. Co-partitioning requires partition_by on both tables, while asymmetric alignment requires it only on the larger table. Default is true.",
         &ENABLE_RANGE_PARTITIONED_JOIN,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -666,7 +666,7 @@ pub fn init() {
         c"Enable ParadeDB's custom scan to run even when the `@@@` operator has not been used in a query, as long as the entire WHERE clause is able to be pushed down",
         &ENABLE_CUSTOM_SCAN_WITHOUT_OPERATOR,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -675,7 +675,7 @@ pub fn init() {
         c"Enable ParadeDB's custom scan to handle queries that include non-indexed field predicates using HeapExpr for heap filtering. When disabled, such queries will fall back to standard PostgreSQL execution",
         &ENABLE_FILTER_PUSHDOWN,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -684,7 +684,7 @@ pub fn init() {
         c"Enable the ColumnarExecState executor for handling multiple string columnar fields or mixed string/numeric columnar fields",
         &ENABLE_COLUMNAR_EXEC,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -696,7 +696,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -707,7 +707,7 @@ pub fn init() {
         0.0,
         f64::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -718,7 +718,7 @@ pub fn init() {
         1.0,
         1_000_000.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -729,7 +729,7 @@ pub fn init() {
         1.0,
         100.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -740,7 +740,7 @@ pub fn init() {
         0.0,
         100000.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -751,7 +751,7 @@ pub fn init() {
         1,
         1_000_000,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -762,7 +762,7 @@ pub fn init() {
         1,
         100,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -773,7 +773,7 @@ pub fn init() {
         1,
         DEFAULT_BUCKET_LIMIT as i32,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -795,7 +795,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -877,7 +877,7 @@ pub fn init() {
         1,
         MAX_VECTOR_CLUSTER_MAX_PROBE,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -888,7 +888,7 @@ pub fn init() {
         0.001,
         10_000.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -899,7 +899,7 @@ pub fn init() {
         1.0,
         16.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     GucRegistry::define_float_guc(
         c"paradedb.vector_router_min_beam_fraction",
@@ -909,7 +909,7 @@ pub fn init() {
         0.0,
         1.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     GucRegistry::define_bool_guc(
         c"paradedb.vector_router_aps",
@@ -917,7 +917,7 @@ pub fn init() {
         c"Applies to full-precision and quantized hierarchical routing.",
         &VECTOR_ROUTER_APS,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     GucRegistry::define_enum_guc(
         c"paradedb.vector_router_audit",
@@ -925,7 +925,7 @@ pub fn init() {
         c"'stored' routes every segment through its stored router and disables the located path. 'flat' also disables the located path and ranks every centroid of every segment exactly instead of using the stored router, under the same probe budget. 'off' routes as configured.",
         &VECTOR_ROUTER_AUDIT,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     // Registered so SHOW and pg_settings stay stable. Nothing reads these.
     GucRegistry::define_float_guc(
@@ -958,7 +958,7 @@ pub fn init() {
         0,
         3,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -1007,7 +1007,7 @@ pub fn init() {
         c"Meant for internal testing usage",
         &ADD_DOC_COUNT_TO_AGGS,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -1016,7 +1016,7 @@ pub fn init() {
         c"When enabled, fuzzy, regex, and range queries use a cheap heuristic for planner selectivity estimation instead of constructing a full Tantivy scorer. Default is true.",
         &ENABLE_HEURISTIC_SELECTIVITY,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -1029,7 +1029,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_enum_guc(
@@ -1042,7 +1042,7 @@ pub fn init() {
           of its own, so this setting does not apply to it.",
         &DEFER_COLUMN_FETCH,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_enum_guc(
@@ -1055,7 +1055,7 @@ pub fn init() {
           this setting as a whole and is read and decoded in one step where it is consumed.",
         &DEFER_STRING_DECODE,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -1069,7 +1069,7 @@ pub fn init() {
           for early row pruning during collection.",
         &ENABLE_SEGMENTED_TOPK,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -1079,7 +1079,7 @@ pub fn init() {
           RankJoinExec with lazy score-ordered (SA) and point-lookup (RA) scan streams.",
         &ENABLE_RANK_JOIN,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -1091,7 +1091,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -1106,7 +1106,7 @@ pub fn init() {
         0.0,
         1.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_float_guc(
@@ -1121,7 +1121,7 @@ pub fn init() {
         0.0,
         1.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -1131,7 +1131,7 @@ pub fn init() {
           topk_as_agg aggregate instead of a SortExec(fetch).",
         &JOINSCAN_FORCE_TOPK_AS_AGG,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_enum_guc(
@@ -1140,7 +1140,7 @@ pub fn init() {
         c"'auto' (default) pushes InList filters up to paradedb.hash_join_inlist_max_distinct_values and hash-table lookup filters above it; 'inlist' pushes InList filters only; 'hash' always uses hash-table lookup filters; 'off' disables Tantivy pushdown of hash-join dynamic filters.",
         &HASH_JOIN_FILTER_PUSHDOWN,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -1151,7 +1151,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -1162,7 +1162,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -1173,7 +1173,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -1184,7 +1184,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     // TermSet strategy density thresholds (issue #4895). The kill-switch
@@ -1199,7 +1199,7 @@ pub fn init() {
         c"When false, TermSetQuery, FastFieldTermSetQuery, and TermPredicateQuery skip galloping even on sorted segments. Acts as a kill-switch for the issue #4895 optimization.",
         &TERM_SET_GALLOP_ENABLED,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     GucRegistry::define_float_guc(
         c"paradedb.term_set_bitset_max_density_unique",
@@ -1209,7 +1209,7 @@ pub fn init() {
         0.0,
         1.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     GucRegistry::define_float_guc(
         c"paradedb.term_set_bitset_max_density_multi",
@@ -1219,7 +1219,7 @@ pub fn init() {
         0.0,
         1.0,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
     GucRegistry::define_int_guc(
         c"paradedb.dynamic_filter_batch_size",
@@ -1230,7 +1230,7 @@ pub fn init() {
         0,
         128_000,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -1277,7 +1277,7 @@ pub fn init() {
         0,
         i32::MAX,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_int_guc(
@@ -1295,7 +1295,7 @@ pub fn init() {
         64 * 1024,
         1024 * 1024 * 1024,
         GucContext::Userset,
-        GucFlags::UNIT_BYTE,
+        GucFlags::UNIT_BYTE | GucFlags::EXPLAIN,
     );
 
     GucRegistry::define_bool_guc(
@@ -1305,7 +1305,7 @@ pub fn init() {
           in PostgreSQL shared memory to avoid redundant re-indexing across queries and parallel workers.",
         &ENABLE_MUTABLE_SEGMENT_CACHE,
         GucContext::Userset,
-        GucFlags::default(),
+        GucFlags::EXPLAIN,
     );
 
     unsafe {
