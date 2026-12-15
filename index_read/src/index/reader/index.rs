@@ -1620,6 +1620,22 @@ impl SearchIndexReader {
         })
     }
 
+    /// Moves the segments of `segments` that this reader skips when searching (empty, or ruled
+    /// out for the query by segment statistics) into `pruned`, so a partition's classification
+    /// reports the segments it actually searches. The three lists still name every segment.
+    pub fn prune_partition_segments(&self, segments: &mut PartitionSegments) {
+        let is_searched = |id: &SegmentId| {
+            self.segment_ordinal_by_id(id)
+                .is_none_or(|ord| self.is_candidate(ord))
+        };
+        for list in [&mut segments.included, &mut segments.partially_included] {
+            let (searched, pruned): (Vec<_>, Vec<_>) =
+                std::mem::take(list).into_iter().partition(is_searched);
+            *list = searched;
+            segments.pruned.extend(pruned);
+        }
+    }
+
     fn directory_segment_num_docs(directory: &MVCCDirectory, reader: &SegmentReader) -> u64 {
         directory
             .segment_num_docs(&reader.segment_id())

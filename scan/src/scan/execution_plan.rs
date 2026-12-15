@@ -649,7 +649,7 @@ impl PgSearchScanPlan {
                 let partition_segments = crate::postgres::customscan::mpp::try_run_on_main_thread(
                     |token| -> Result<PartitionSegments> {
                         let reader = &scan_state.get(token).reader;
-                        match classified {
+                        let mut segments = match classified {
                             Some(
                                 ReceivedClassification::SharedView(segments)
                                 | ReceivedClassification::Snapshot(segments),
@@ -662,7 +662,10 @@ impl PgSearchScanPlan {
                                 ))
                             }
                             _ => Ok(segments_for_partition(reader, &boundaries, assigned)),
-                        }
+                        }?;
+                        // Count segments the query rules out as pruned, as the search skips them.
+                        reader.prune_partition_segments(&mut segments);
+                        Ok(segments)
                     },
                 )?;
                 variant.partition_segments = Some(partition_segments);
