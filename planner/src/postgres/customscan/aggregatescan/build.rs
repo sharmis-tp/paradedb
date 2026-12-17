@@ -408,6 +408,19 @@ impl AggregateCSClause {
             .collect()
     }
 
+    /// The pushed-down `ORDER BY` direction of each leading `GROUP BY` level, by nesting depth.
+    ///
+    /// NULL placement belongs to a sort key position, not to an indexed field: one JSON path
+    /// grouped as `text` and as `jsonb` reads the same field at two levels, and each level can
+    /// ask for a different `NULLS FIRST`/`NULLS LAST` (#7709).
+    pub fn pushed_group_orders(&self) -> Vec<SortDirection> {
+        self.orderby
+            .pushed_orders()
+            .iter()
+            .map(|order| order.direction)
+            .collect()
+    }
+
     /// Build this clause and also return the raw `custom_scan_tlist` (`[group_exprs..., aggrefs...]`)
     /// for PostgreSQL's `set_customscan_references` and `ExecProject`.
     pub fn build_with_scan_tlist<CS: CustomScan<Args = CreateUpperPathsHookArgs>>(

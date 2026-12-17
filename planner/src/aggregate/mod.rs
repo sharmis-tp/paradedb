@@ -28,7 +28,7 @@ use crate::aggregate::interrupt_collector::InterruptableCollector;
 use crate::aggregate::mvcc_collector::MVCCFilterCollector;
 use crate::api::aggregate::MvccVisibilityExt;
 use crate::api::version::VersionInfo;
-use crate::api::{HashSet, MvccVisibility};
+use crate::api::{HashSet, MvccVisibility, SortDirection};
 use crate::index::mvcc::{MvccSatisfies, SegmentView};
 use crate::index::reader::index::{SearchIndexReader, SegmentPruningEstimate};
 use crate::launch_parallel_process;
@@ -55,7 +55,7 @@ use crate::postgres::utils::ExprContextGuard;
 use crate::query::SearchQueryInput;
 use crate::query::tid_bitmap_stream::SharedBitmapHandle;
 use crate::query::tid_bitmap_stream::{BitmapCell, BitmapCursorSource};
-use crate::schema::SearchIndexSchema;
+use crate::schema::{SearchFieldType, SearchIndexSchema};
 
 use parking_lot::Mutex;
 use pgrx::{check_for_interrupts, pg_sys};
@@ -489,9 +489,9 @@ impl<'a> ParallelAggregationWorker<'a> {
             &opened_reader
         };
 
-        let use_min_sentinel_fields = match self.aggregation.as_ref() {
-            Some(AggregateRequest::Sql(clause)) => clause.use_min_sentinel_fields(),
-            _ => HashSet::default(),
+        let null_sentinels = match self.aggregation.as_ref() {
+            Some(AggregateRequest::Sql(clause)) => NullSentinels::for_clause(clause),
+            _ => NullSentinels::default(),
         };
         let from_sql = matches!(self.aggregation.as_ref(), Some(AggregateRequest::Sql(_)));
         let count_all = matches!(self.aggregation.as_ref(), Some(AggregateRequest::Sql(clause))
@@ -502,7 +502,7 @@ impl<'a> ParallelAggregationWorker<'a> {
         let schema = indexrel.schema()?;
         if from_sql {
             // ensure GROUP BY includes a bucket for documents missing the group-by value
-            set_missing_on_terms(&mut aggregations, &schema, &use_min_sentinel_fields);
+            set_missing_on_terms(&mut aggregations, &schema, &null_sentinels, 0);
         }
 
         let nworkers = self.state.launched_workers();
@@ -688,10 +688,10 @@ pub fn execute_aggregate(
     unsafe {
         // Determine once whether this aggregation request originated from SQL
         let agg_from_sql = matches!(&agg_req, AggregateRequest::Sql(_));
-        // Extract fields needing min sentinel before agg_req is moved
-        let use_min_sentinel_fields = match &agg_req {
-            AggregateRequest::Sql(clause) => clause.use_min_sentinel_fields(),
-            _ => HashSet::default(),
+        // Extract the NULL sentinel choices before agg_req is moved
+        let null_sentinels = match &agg_req {
+            AggregateRequest::Sql(clause) => NullSentinels::for_clause(clause),
+            _ => NullSentinels::default(),
         };
         let reader = SearchIndexReader::open_with_context(
             index,
@@ -868,7 +868,7 @@ pub fn execute_aggregate(
             // normalize missing on terms here too before merge, but only for SQL-originated requests
             if agg_from_sql {
                 let schema = index.schema()?;
-                set_missing_on_terms(&mut aggregations, &schema, &use_min_sentinel_fields);
+                set_missing_on_terms(&mut aggregations, &schema, &null_sentinels, 0);
             }
             // Get the tokenizer manager from the index (has all custom tokenizers registered)
             let tokenizer_manager = reader.searcher().index().tokenizers().clone();
@@ -917,7 +917,7 @@ pub fn execute_aggregate(
             let mut aggregations: Aggregations = agg_req.try_into()?;
             if agg_from_sql {
                 let schema = index.schema()?;
-                set_missing_on_terms(&mut aggregations, &schema, &use_min_sentinel_fields);
+                set_missing_on_terms(&mut aggregations, &schema, &null_sentinels, 0);
             }
             let agg_results = if let Some((agg_results, stats)) = worker_result {
                 if let Some(output) = visibility_stats {
@@ -943,19 +943,118 @@ pub fn execute_aggregate(
     }
 }
 
-// Sentinel strings for NULL values in terms aggregations (used for text/json columns).
+// Sentinel strings for NULL values in terms aggregations.
 // Using longer prefixes and extreme Unicode codepoints to minimize collision risk.
-pub const NULL_SENTINEL_MIN: &str = "\u{0000}\u{0000}\u{0000}\u{0000}__PDB_NULL__"; // Sorts BEFORE other strings
+// PostgreSQL text and jsonb cannot hold NUL, so no real string equals `NULL_SENTINEL_MIN`.
+pub const NULL_SENTINEL_MIN: &str = "\u{0000}\u{0000}\u{0000}\u{0000}__PDB_NULL__"; // Sorts BEFORE other non-empty strings
 pub const NULL_SENTINEL_MAX: &str = "\u{10FFFF}\u{10FFFF}\u{10FFFF}\u{10FFFF}__PDB_NULL__"; // Sorts AFTER other strings (max Unicode codepoint)
+
+/// How [`set_missing_on_terms`] picks the `missing` key of each terms aggregation.
+#[derive(Debug, Default, Clone)]
+pub struct NullSentinels {
+    /// The pushed-down `ORDER BY` direction of each SQL `GROUP BY` level, by nesting depth.
+    grouped_orders: Vec<SortDirection>,
+    /// Fields whose other terms aggregations (inside a `pdb.agg()` spec) take the MIN sentinel.
+    min_fields: HashSet<String>,
+}
+
+impl NullSentinels {
+    pub fn for_clause(clause: &AggregateCSClause) -> Self {
+        Self {
+            grouped_orders: clause.pushed_group_orders(),
+            min_fields: clause.use_min_sentinel_fields(),
+        }
+    }
+}
+
+/// True when NULL should compare below every value under `direction`: first in `ASC NULLS FIRST`,
+/// last in `DESC NULLS LAST`.
+fn null_sorts_low(direction: SortDirection) -> bool {
+    matches!(
+        direction,
+        SortDirection::AscNullsFirst | SortDirection::DescNullsLast
+    )
+}
+
+/// True when the terms buckets of a field of this type are keyed by numbers rather than strings.
+/// In Tantivy's key order every string key sorts below every number key.
+fn has_numeric_bucket_keys(field_type: Option<SearchFieldType>) -> bool {
+    matches!(
+        field_type,
+        Some(
+            SearchFieldType::I64(_)
+                | SearchFieldType::U64(_)
+                | SearchFieldType::F64(_)
+                | SearchFieldType::Bool(_)
+                | SearchFieldType::Numeric64(..)
+        )
+    )
+}
+
+/// The `missing` key of a SQL `GROUP BY` level, or `None` for a legacy `DateTime` column, whose
+/// NULL rows the terms aggregation leaves out.
+///
+/// The key is always a string sentinel, so the NULL group is a bucket of its own: a number key
+/// such as `i64::MAX` would merge with the real value (#6627). On a string-keyed field the
+/// sentinel sorts to the end `direction` asks for. On a number-keyed field Tantivy sorts it before
+/// every number (first under `ASC`, last under `DESC`); the scan moves it to the right end afterwards (see
+/// `AggregationResults::place_null_buckets`).
+fn grouped_missing_key(
+    field_type: Option<SearchFieldType>,
+    direction: Option<SortDirection>,
+) -> Option<Key> {
+    if matches!(field_type, Some(SearchFieldType::Date(_))) {
+        // DateTime fields: Tantivy's terms aggregation doesn't accept Key::I64 for DateTime
+        // columns (it validates the Key type against column type), so NULL dates are left out
+        // of GROUP BY results rather than appearing as a separate group.
+        //
+        // As of v0.24.1 (DATETIME_I64_STORAGE_VERSION), this is a legacy-only codepath: new
+        // indexes store datetime values as i64 and so take the string sentinel below.
+        return None;
+    }
+    Some(Key::Str(
+        if direction.is_some_and(null_sorts_low) {
+            NULL_SENTINEL_MIN
+        } else {
+            NULL_SENTINEL_MAX
+        }
+        .to_string(),
+    ))
+}
+
+/// Whether Tantivy sorts the NULL bucket of a key-ordered SQL `GROUP BY` level at (or, behind an
+/// empty string, next to) the front of its buckets, so that truncating the buckets at
+/// `paradedb.max_term_agg_buckets` keeps it. Legacy `DateTime` columns have no NULL bucket.
+pub fn null_bucket_sorts_to_front(
+    schema: &SearchIndexSchema,
+    field: &str,
+    direction: SortDirection,
+) -> bool {
+    let field_type = schema.get_field_type(field);
+    if matches!(field_type, Some(SearchFieldType::Date(_))) {
+        return true;
+    }
+    if has_numeric_bucket_keys(field_type) {
+        // The string sentinel sorts before every number.
+        matches!(
+            direction,
+            SortDirection::AscNullsFirst | SortDirection::AscNullsLast
+        )
+    } else {
+        matches!(
+            direction,
+            SortDirection::AscNullsFirst | SortDirection::DescNullsFirst
+        )
+    }
+}
 
 // recursively set a `missing` bucket on all terms aggregations so NULL values produce a group
 fn set_missing_on_terms(
     aggs: &mut Aggregations,
     schema: &SearchIndexSchema,
-    use_min_sentinel_fields: &HashSet<String>,
+    sentinels: &NullSentinels,
+    depth: usize,
 ) {
-    use crate::schema::SearchFieldType;
-
     for (
         name,
         Aggregation {
@@ -966,6 +1065,7 @@ fn set_missing_on_terms(
     {
         let is_sql_groupby_terms =
             name == crate::postgres::customscan::aggregatescan::build::GroupedKey::NAME;
+        let is_terms = matches!(agg, AggregationVariants::Terms(_));
         if let AggregationVariants::Terms(terms) = agg
             && terms.missing.is_none()
             // SQL GROUP BY on an array column always groups on `UNNEST(col)`. In PostgreSQL,
@@ -977,64 +1077,60 @@ fn set_missing_on_terms(
                     .search_field_with_data(&terms.field)
                     .is_some_and(|(_, data)| data.is_array))
         {
-            // use_min determines if we use MIN sentinels (sort first) or MAX sentinels (sort last)
-            let use_min = use_min_sentinel_fields.contains(&terms.field);
-            // NOTE: We must use type-appropriate sentinels because Tantivy's terms aggregation
-            // sorts buckets by their key type. Using mismatched types (e.g., string sentinel
-            // for numeric column) would break the sort order.
-            //
-            // WARNING: Numeric sentinels (i64::MIN/MAX, u64::MAX, f64::MIN/MAX) could
-            // theoretically collide with valid data values, though this is unlikely in practice.
-            // TODO: Consider improving Tantivy's NULL handling in aggregates to avoid this.
-            let sentinel = match schema.get_field_type(&terms.field) {
-                Some(SearchFieldType::I64(_)) => Some(if use_min {
-                    Key::I64(i64::MIN)
-                } else {
-                    Key::I64(i64::MAX)
-                }),
-                Some(SearchFieldType::Date(_)) => {
-                    // DateTime fields: Tantivy's terms aggregation doesn't accept Key::I64
-                    // for DateTime columns (it validates the Key type against column type).
-                    // We skip setting a missing value, which means NULL dates will be
-                    // excluded from GROUP BY results rather than appearing as a separate group.
-                    // This matches standard SQL behavior where NULLs are typically excluded
-                    // from aggregations unless explicitly handled.
-                    //
-                    // As of v0.24.1 (DATETIME_I64_STORAGE_VERSION), this is a legacy-only
-                    // codepath: new indexes store datetime values as i64 and so use the
-                    // I64 sentinel arm above.
-                    None
-                }
-                Some(SearchFieldType::U64(_)) => {
-                    // For U64, 0 is a common value so we use string for MIN
-                    Some(if use_min {
-                        Key::Str(NULL_SENTINEL_MIN.to_string())
-                    } else {
-                        Key::U64(u64::MAX)
-                    })
-                }
-                Some(SearchFieldType::F64(_)) => Some(if use_min {
-                    Key::F64(f64::MIN)
-                } else {
-                    Key::F64(f64::MAX)
-                }),
-                Some(SearchFieldType::Bool(_)) => Some(if use_min {
-                    Key::Str(NULL_SENTINEL_MIN.to_string())
-                } else {
-                    Key::Str(NULL_SENTINEL_MAX.to_string())
-                }),
-                _ => {
-                    // Default for text/json/etc - string sentinels are safe here
-                    Some(if use_min {
-                        Key::Str(NULL_SENTINEL_MIN.to_string())
-                    } else {
-                        Key::Str(NULL_SENTINEL_MAX.to_string())
-                    })
-                }
+            let field_type = schema.get_field_type(&terms.field);
+            terms.missing = if is_sql_groupby_terms {
+                grouped_missing_key(field_type, sentinels.grouped_orders.get(depth).copied())
+            } else {
+                pdb_agg_missing_key(field_type, sentinels.min_fields.contains(&terms.field))
             };
-            terms.missing = sentinel;
         }
-        set_missing_on_terms(sub_aggregation, schema, use_min_sentinel_fields);
+        // Each nested SQL GROUP BY level is one sort key position deeper.
+        let child_depth = if is_sql_groupby_terms && is_terms {
+            depth + 1
+        } else {
+            depth
+        };
+        set_missing_on_terms(sub_aggregation, schema, sentinels, child_depth);
+    }
+}
+
+/// The `missing` key of a terms aggregation inside a `pdb.agg()` spec of a SQL `GROUP BY` query.
+/// `scrub_missing_sentinel_value` turns it back into a JSON `null`.
+fn pdb_agg_missing_key(field_type: Option<SearchFieldType>, use_min: bool) -> Option<Key> {
+    // NOTE: We must use type-appropriate sentinels because Tantivy's terms aggregation
+    // sorts buckets by their key type. Using mismatched types (e.g., string sentinel
+    // for numeric column) would break the sort order.
+    //
+    // WARNING: Numeric sentinels (i64::MIN/MAX, u64::MAX, f64::MIN/MAX) could
+    // theoretically collide with valid data values, though this is unlikely in practice.
+    // TODO: Consider improving Tantivy's NULL handling in aggregates to avoid this.
+    match field_type {
+        Some(SearchFieldType::I64(_)) => Some(if use_min {
+            Key::I64(i64::MIN)
+        } else {
+            Key::I64(i64::MAX)
+        }),
+        // See `grouped_missing_key`.
+        Some(SearchFieldType::Date(_)) => None,
+        Some(SearchFieldType::U64(_)) => {
+            // For U64, 0 is a common value so we use string for MIN
+            Some(if use_min {
+                Key::Str(NULL_SENTINEL_MIN.to_string())
+            } else {
+                Key::U64(u64::MAX)
+            })
+        }
+        Some(SearchFieldType::F64(_)) => Some(if use_min {
+            Key::F64(f64::MIN)
+        } else {
+            Key::F64(f64::MAX)
+        }),
+        // Default for text/json/bool/etc - string sentinels are safe here
+        _ => Some(if use_min {
+            Key::Str(NULL_SENTINEL_MIN.to_string())
+        } else {
+            Key::Str(NULL_SENTINEL_MAX.to_string())
+        }),
     }
 }
 
@@ -1069,6 +1165,76 @@ pub fn scrub_missing_sentinel_value(val: &mut serde_json::Value) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod grouped_missing_key_tests {
+    use super::*;
+
+    fn min() -> Option<Key> {
+        Some(Key::Str(NULL_SENTINEL_MIN.to_string()))
+    }
+
+    fn max() -> Option<Key> {
+        Some(Key::Str(NULL_SENTINEL_MAX.to_string()))
+    }
+
+    #[test]
+    fn numeric_keys_get_a_string_sentinel() {
+        for field_type in [
+            SearchFieldType::I64(pg_sys::INT8OID),
+            SearchFieldType::U64(pg_sys::INT8OID),
+            SearchFieldType::F64(pg_sys::FLOAT8OID),
+            SearchFieldType::Bool(pg_sys::BOOLOID),
+        ] {
+            for direction in [
+                None,
+                Some(SortDirection::AscNullsFirst),
+                Some(SortDirection::AscNullsLast),
+                Some(SortDirection::DescNullsFirst),
+                Some(SortDirection::DescNullsLast),
+            ] {
+                let key = grouped_missing_key(Some(field_type), direction);
+                assert!(
+                    matches!(key, Some(Key::Str(_))),
+                    "{field_type:?} {direction:?}: {key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn string_sentinel_follows_the_sort_key_position() {
+        let text = Some(SearchFieldType::Text(pg_sys::TEXTOID));
+        assert_eq!(
+            grouped_missing_key(text, Some(SortDirection::AscNullsFirst)),
+            min()
+        );
+        assert_eq!(
+            grouped_missing_key(text, Some(SortDirection::DescNullsLast)),
+            min()
+        );
+        assert_eq!(
+            grouped_missing_key(text, Some(SortDirection::AscNullsLast)),
+            max()
+        );
+        assert_eq!(
+            grouped_missing_key(text, Some(SortDirection::DescNullsFirst)),
+            max()
+        );
+        assert_eq!(grouped_missing_key(text, None), max());
+    }
+
+    #[test]
+    fn legacy_datetime_keys_get_no_sentinel() {
+        assert_eq!(
+            grouped_missing_key(
+                Some(SearchFieldType::Date(pg_sys::TIMESTAMPOID)),
+                Some(SortDirection::AscNullsFirst)
+            ),
+            None
+        );
     }
 }
 

@@ -87,20 +87,22 @@ WHERE id @@@ pdb.all()
 GROUP BY rating
 ORDER BY rating
 LIMIT 5 OFFSET 5;
-                                                         QUERY PLAN                                                          
------------------------------------------------------------------------------------------------------------------------------
+                                                                       QUERY PLAN                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    Output: rating, (count(*))
-   ->  Custom Scan (ParadeDB Aggregate Scan) on public.products
+   ->  Custom Scan (ParadeDB Aggregate Scan)
          Output: rating, (count(*))
-         Index: products_idx
-         Tantivy Query: {"with_index":{"query":{"all":{"field":"id"}}}}
-           Applies to Aggregates: COUNT(*)
-           Group By: rating
-           Limit: 5
-           Offset: 5
-           Aggregate Definition: {"grouped":{"terms":{"field":"rating","order":{"_key":"asc"},"segment_size":10,"size":10}}}
-(11 rows)
+         Backend: DataFusion
+         Indexes: products_idx (products)
+         Group By: rating
+         Aggregates: COUNT(*)
+         DataFusion Physical Plan: 
+           : SortExec: TopK(fetch=10), expr=[rating@0 ASC NULLS LAST], preserve_partitioning=[false]
+           :   AggregateExec: mode=Single, gby=[rating@0 as rating], aggr=[count(1) as agg_0]
+           :     CooperativeExec
+           :       PgSearchScan: table=products, segments=1, dynamic_filters=1, visibility=eager, query={"with_index":{"query":{"all":{"field":"id"}}}}
+(13 rows)
 
 SELECT rating, COUNT(*) FROM products
 WHERE id @@@ pdb.all()

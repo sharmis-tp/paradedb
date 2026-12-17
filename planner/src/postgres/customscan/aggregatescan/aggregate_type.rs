@@ -340,9 +340,8 @@ impl AggregateType {
     }
 
     /// A non-NULL bucket of a `GROUP BY` key has a value in every row, so its `doc_count` is
-    /// `COUNT(field)`. A `FILTER` changes which rows count. Only a key whose NULL bucket gets a
-    /// string sentinel qualifies: a numeric or timestamp key can hold a real value equal to its
-    /// sentinel, such as `'infinity'` or `i64::MAX`.
+    /// `COUNT(field)`. A `FILTER` changes which rows count. Only a column marked
+    /// `string_null_sentinel` qualifies; numeric and timestamp keys count with a metric.
     pub fn mark_group_key(&mut self, grouping_columns: &[GroupingColumn]) {
         if let AggregateType::Count {
             field,

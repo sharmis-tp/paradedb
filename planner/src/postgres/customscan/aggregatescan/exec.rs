@@ -15,9 +15,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-use crate::aggregate::scrub_missing_sentinel_value;
-use crate::api::HashMap;
+use crate::aggregate::{NULL_SENTINEL_MAX, NULL_SENTINEL_MIN, scrub_missing_sentinel_value};
 use crate::api::version::VersionInfo;
+use crate::api::{HashMap, SortDirection};
 use crate::customscan::aggregatescan::build::{
     AggregationKey, DocCountKey, FilterSentinelKey, GroupedKey,
 };
@@ -269,6 +269,70 @@ impl AggregationResults {
         }
 
         max_buckets != 0 && walk(self.0.values(), max_buckets)
+    }
+
+    /// Moves the NULL bucket of each SQL `GROUP BY` level whose key order was pushed down to the
+    /// end its `NULLS FIRST`/`NULLS LAST` asks for. `grouped_orders` holds the pushed direction
+    /// of each leading level, by nesting depth.
+    ///
+    /// Tantivy sorts the string NULL sentinel as a key: before every number key under `ASC`
+    /// (#6627), and after an empty string under `ASC NULLS FIRST` (#7236). Placement follows the
+    /// sort key position, so two levels on one field can put NULL at opposite ends (#7709).
+    pub fn place_null_buckets(&mut self, grouped_orders: &[SortDirection]) {
+        fn walk(
+            map: &mut HashMap<String, TantivyAggregationResult>,
+            grouped_orders: &[SortDirection],
+            depth: usize,
+        ) {
+            if depth >= grouped_orders.len() {
+                return;
+            }
+            if let Some(TantivyAggregationResult::BucketResult(BucketResult::Filter(filter))) =
+                map.get_mut(FilterSentinelKey::NAME)
+            {
+                walk(&mut filter.sub_aggregations.0, grouped_orders, depth);
+            }
+            if let Some(TantivyAggregationResult::BucketResult(BucketResult::Terms {
+                buckets,
+                ..
+            })) = map.get_mut(GroupedKey::NAME)
+            {
+                place_null_bucket(buckets, nulls_first(grouped_orders[depth]));
+                for bucket in buckets.iter_mut() {
+                    walk(&mut bucket.sub_aggregation.0, grouped_orders, depth + 1);
+                }
+            }
+        }
+
+        walk(&mut self.0, grouped_orders, 0);
+    }
+
+    /// For a single-level `GROUP BY` ordered by its key under `direction` and truncated at
+    /// `paradedb.max_term_agg_buckets`: how many leading rows, after [`Self::place_null_buckets`],
+    /// are the rows PostgreSQL would return first.
+    ///
+    /// Tantivy keeps a prefix of the real keys in order, plus the NULL bucket when it sorts
+    /// inside the kept prefix. `null_sorts_to_front` says whether it would: when it would and is
+    /// absent, the input has no NULL group.
+    pub fn truncated_ordered_prefix(
+        &self,
+        direction: SortDirection,
+        null_sorts_to_front: bool,
+    ) -> usize {
+        let buckets = match self.0.get(FilterSentinelKey::NAME) {
+            Some(TantivyAggregationResult::BucketResult(BucketResult::Filter(filter))) => {
+                grouped_buckets(&filter.sub_aggregations.0)
+            }
+            _ => grouped_buckets(&self.0),
+        }
+        .unwrap_or_default();
+        let has_null = buckets.iter().any(|bucket| is_null_bucket_key(&bucket.key));
+        truncated_ordered_prefix(
+            buckets.len(),
+            has_null,
+            nulls_first(direction),
+            null_sorts_to_front,
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -528,6 +592,53 @@ impl AggregationResults {
     }
 }
 
+fn nulls_first(direction: SortDirection) -> bool {
+    matches!(
+        direction,
+        SortDirection::AscNullsFirst | SortDirection::DescNullsFirst
+    )
+}
+
+/// True for the bucket of a SQL `GROUP BY` level that holds the rows whose key is NULL.
+pub fn is_null_bucket_key(key: &Key) -> bool {
+    matches!(key, Key::Str(s) if s == NULL_SENTINEL_MIN || s == NULL_SENTINEL_MAX)
+}
+
+/// Moves the NULL bucket, if any, to the front or the back, keeping the order of the others.
+fn place_null_bucket(buckets: &mut Vec<BucketEntry>, nulls_first: bool) {
+    let Some(position) = buckets
+        .iter()
+        .position(|bucket| is_null_bucket_key(&bucket.key))
+    else {
+        return;
+    };
+    let null_bucket = buckets.remove(position);
+    if nulls_first {
+        buckets.insert(0, null_bucket);
+    } else {
+        buckets.push(null_bucket);
+    }
+}
+
+/// See [`AggregationResults::truncated_ordered_prefix`].
+fn truncated_ordered_prefix(
+    len: usize,
+    has_null: bool,
+    nulls_first: bool,
+    null_sorts_to_front: bool,
+) -> usize {
+    match (nulls_first, has_null) {
+        // The NULL row leads, followed by a prefix of the real keys.
+        (true, true) => len,
+        // No NULL group at all, or one that truncation dropped: only the first case is safe.
+        (true, false) if null_sorts_to_front => len,
+        (true, false) => 0,
+        // Real keys past the kept prefix belong before the NULL row.
+        (false, true) => len - 1,
+        (false, false) => len,
+    }
+}
+
 /// The buckets of the "grouped" terms aggregation at this level, if there is one.
 fn grouped_buckets(map: &HashMap<String, TantivyAggregationResult>) -> Option<&[BucketEntry]> {
     match map.get(GroupedKey::NAME) {
@@ -600,5 +711,94 @@ impl<'a> BucketLookup<'a> {
                 .find(|b| LookupKey::new(&b.key).as_ref() == Some(&key)),
             BucketLookup::Index(index) => index.get(&key).copied(),
         }
+    }
+}
+
+#[cfg(test)]
+mod null_bucket_tests {
+    use super::*;
+
+    fn bucket(key: Key) -> BucketEntry {
+        BucketEntry {
+            key_as_string: None,
+            key,
+            doc_count: 1,
+            sub_aggregation: Default::default(),
+        }
+    }
+
+    fn keys(buckets: &[BucketEntry]) -> Vec<Key> {
+        buckets.iter().map(|bucket| bucket.key.clone()).collect()
+    }
+
+    fn null() -> Key {
+        Key::Str(NULL_SENTINEL_MIN.to_string())
+    }
+
+    #[test]
+    fn numeric_extrema_are_not_null_buckets() {
+        assert!(!is_null_bucket_key(&Key::I64(i64::MAX)));
+        assert!(!is_null_bucket_key(&Key::I64(i64::MIN)));
+        assert!(!is_null_bucket_key(&Key::U64(u64::MAX)));
+        assert!(!is_null_bucket_key(&Key::F64(f64::MAX)));
+        assert!(!is_null_bucket_key(&Key::F64(f64::MIN)));
+        assert!(!is_null_bucket_key(&Key::Str(String::new())));
+        assert!(is_null_bucket_key(&Key::Str(NULL_SENTINEL_MIN.to_string())));
+        assert!(is_null_bucket_key(&Key::Str(NULL_SENTINEL_MAX.to_string())));
+    }
+
+    #[test]
+    fn moves_null_bucket_behind_numbers() {
+        // Tantivy's ASC order: the string sentinel sorts before every number.
+        let mut buckets = vec![
+            bucket(null()),
+            bucket(Key::I64(i64::MIN)),
+            bucket(Key::I64(10)),
+            bucket(Key::I64(i64::MAX)),
+        ];
+        place_null_bucket(&mut buckets, false);
+        assert_eq!(
+            keys(&buckets),
+            vec![Key::I64(i64::MIN), Key::I64(10), Key::I64(i64::MAX), null()]
+        );
+    }
+
+    #[test]
+    fn moves_null_bucket_before_empty_string() {
+        let mut buckets = vec![
+            bucket(Key::Str(String::new())),
+            bucket(null()),
+            bucket(Key::Str("a".to_string())),
+        ];
+        place_null_bucket(&mut buckets, true);
+        assert_eq!(
+            keys(&buckets),
+            vec![null(), Key::Str(String::new()), Key::Str("a".to_string())]
+        );
+    }
+
+    #[test]
+    fn leaves_buckets_without_null_unchanged() {
+        let mut buckets = vec![bucket(Key::I64(2)), bucket(Key::I64(1))];
+        place_null_bucket(&mut buckets, true);
+        assert_eq!(keys(&buckets), vec![Key::I64(2), Key::I64(1)]);
+    }
+
+    #[test]
+    fn truncated_prefix_with_null_first() {
+        // The NULL bucket survived truncation: every row is in place.
+        assert_eq!(truncated_ordered_prefix(10, true, true, false), 10);
+        // No NULL bucket, but it would have sorted into the kept prefix: there is none.
+        assert_eq!(truncated_ordered_prefix(10, false, true, true), 10);
+        // No NULL bucket, and truncation may have dropped it: nothing can be trusted.
+        assert_eq!(truncated_ordered_prefix(10, false, true, false), 0);
+    }
+
+    #[test]
+    fn truncated_prefix_with_null_last() {
+        // Dropped real keys belong between the kept ones and the NULL row.
+        assert_eq!(truncated_ordered_prefix(10, true, false, true), 9);
+        assert_eq!(truncated_ordered_prefix(10, true, false, false), 9);
+        assert_eq!(truncated_ordered_prefix(10, false, false, false), 10);
     }
 }

@@ -71,7 +71,10 @@ use crate::gucs;
 use crate::postgres::customscan::joinscan::build::{JoinLevelExpr, RelNode};
 use crate::postgres::customscan::joinscan::vector_explain;
 
-use crate::aggregate::{AggregateRequest, NULL_SENTINEL_MAX, NULL_SENTINEL_MIN, execute_aggregate};
+use crate::aggregate::{
+    AggregateRequest, NULL_SENTINEL_MAX, NULL_SENTINEL_MIN, execute_aggregate,
+    null_bucket_sorts_to_front,
+};
 use crate::customscan::aggregatescan::build::AggregateCSClause;
 use crate::index::mvcc::{MvccSatisfies, SegmentView};
 use crate::index::reader::index::SearchIndexManifest;
@@ -97,7 +100,7 @@ use crate::postgres::customscan::aggregatescan::pdb_agg::assemble_pdb_agg_rows;
 use crate::postgres::customscan::aggregatescan::privdat::PrivateData;
 use crate::postgres::customscan::aggregatescan::scan_state::{AggregateScanState, ExecutionState};
 use crate::postgres::customscan::bitmap_intersection::{self, BitmapPlanner};
-use crate::postgres::customscan::builders::custom_path::CustomPathBuilder;
+use crate::postgres::customscan::builders::custom_path::{CustomPathBuilder, pathkey_direction};
 use crate::postgres::customscan::builders::custom_scan::CustomScanBuilder;
 use crate::postgres::customscan::builders::custom_state::{
     CustomScanStateBuilder, CustomScanStateWrapper,
@@ -163,10 +166,10 @@ pub fn aggregation_results_iter(
         .into_iter()
         .map(|column| column.field_name)
         .collect();
+    let static_fetch = aggregate_clause.static_fetch();
+    let grouped_orders = aggregate_clause.pushed_group_orders();
     let truncation_recoverable = grouping_fields.len() == 1
-        && aggregate_clause
-            .static_fetch()
-            .is_some_and(|fetch| fetch as u64 <= bucket_limit as u64);
+        && static_fetch.is_some_and(|fetch| fetch as u64 <= bucket_limit as u64);
 
     let mut bitmap_exec = state.custom_state_mut().bitmap_exec.take();
     let mut segment_pruning = std::mem::take(&mut state.custom_state_mut().segment_pruning);
@@ -174,7 +177,7 @@ pub fn aggregation_results_iter(
     let mut parallelism = AggregateParallelism::default();
     let collect_visibility_stats =
         unsafe { !planstate.is_null() && !(*planstate).instrument.is_null() };
-    let result: AggregationResults = execute_aggregate(
+    let mut result: AggregationResults = execute_aggregate(
         state.custom_state().indexrel(),
         query,
         AggregateRequest::Sql(aggregate_clause),
@@ -195,7 +198,25 @@ pub fn aggregation_results_iter(
     state.custom_state_mut().visibility_stats = visibility_stats;
     state.custom_state_mut().parallelism = collect_visibility_stats.then_some(parallelism);
 
-    if !truncation_recoverable && result.any_terms_truncated(bucket_limit as u64) {
+    let truncated = result.any_terms_truncated(bucket_limit as u64);
+    // The NULL bucket of a key-ordered level is moved into place after Tantivy truncates the
+    // buckets, so a truncated result is only good for the rows ahead of a NULL group that
+    // truncation may have dropped or pushed out of place.
+    let truncation_recoverable = truncation_recoverable
+        && match (grouped_orders.first(), static_fetch) {
+            (Some(&direction), Some(fetch)) if truncated => {
+                let schema = state
+                    .custom_state()
+                    .indexrel()
+                    .schema()
+                    .unwrap_or_else(|e| pgrx::error!("failed to open index schema: {e}"));
+                let null_sorts_to_front =
+                    null_bucket_sorts_to_front(&schema, &grouping_fields[0], direction);
+                fetch <= result.truncated_ordered_prefix(direction, null_sorts_to_front)
+            }
+            _ => true,
+        };
+    if !truncation_recoverable && truncated {
         let on_fields = if grouping_fields.is_empty() {
             String::new()
         } else {
@@ -221,6 +242,7 @@ pub fn aggregation_results_iter(
             vec![AggregationResultsRow::default()].into_iter()
         }
     } else {
+        result.place_null_buckets(&grouped_orders);
         result.into_iter()
     }
 }
@@ -388,6 +410,49 @@ unsafe fn grouping_key_order_is_pushdown_safe(args: &CreateUpperPathsHookArgs) -
                 CollationOperation::Ordering,
             )
     })
+}
+
+/// Whether a single-column `GROUP BY` ordered by its key and bounded by a `LIMIT` within
+/// `max_buckets` still returns the right NULL group once Tantivy truncates the buckets at that cap.
+///
+/// The scan moves the NULL bucket to the requested end only after truncation. For a key whose
+/// buckets are numbers or booleans, Tantivy sorts the string NULL sentinel first under `ASC` and
+/// last under `DESC`: `DESC NULLS FIRST` can lose the NULL group, and `ASC NULLS LAST` spends one
+/// bucket on it. Keys of other types are treated like numbers, since only text keys are known to
+/// get a sentinel that already sorts to the requested end.
+unsafe fn null_group_survives_truncation(
+    args: &CreateUpperPathsHookArgs,
+    max_buckets: f64,
+) -> bool {
+    let parse = args.root().parse;
+    let sort_pathkeys = PgList::<pg_sys::PathKey>::from_pg(args.root().sort_pathkeys);
+    let Some(pathkey) = sort_pathkeys.get_ptr(0) else {
+        return true;
+    };
+    let sort_clauses = PgList::<pg_sys::SortGroupClause>::from_pg((*parse).sortClause);
+    let Some(sort_clause) = sort_clauses.get_ptr(0) else {
+        return true;
+    };
+    let sort_expr = pg_sys::get_sortgroupclause_expr(sort_clause, (*parse).targetList);
+    let string_keys = matches!(
+        pg_sys::exprType(crate::postgres::utils::strip_relabel(sort_expr.cast())),
+        pg_sys::TEXTOID
+            | pg_sys::VARCHAROID
+            | pg_sys::BPCHAROID
+            | pg_sys::UUIDOID
+            | pg_sys::JSONOID
+            | pg_sys::JSONBOID
+    );
+    if string_keys {
+        return true;
+    }
+    match pathkey_direction(pathkey) {
+        SortDirection::AscNullsFirst | SortDirection::DescNullsLast => true,
+        SortDirection::DescNullsFirst => false,
+        SortDirection::AscNullsLast => args
+            .limit_plus_offset()
+            .is_some_and(|fetch| (fetch as f64) < max_buckets),
+    }
 }
 
 /// Why the DataFusion aggregate path declined to produce a custom path.
@@ -734,6 +799,7 @@ impl CustomScan for AggregateScan {
                         let bounded_on_tantivy = builder.args().is_single_grouping_column()
                             && builder.args().orders_by_grouping_key()
                             && grouping_key_order_is_pushdown_safe(builder.args())
+                            && null_group_survives_truncation(builder.args(), max_buckets)
                             && builder
                                 .args()
                                 .limit_plus_offset()
@@ -2797,23 +2863,10 @@ fn decode_safe_cast(
     }
 }
 
-/// True when a group key is the sentinel Tantivy's terms aggregation puts on the bucket of rows
-/// whose column is NULL (handles both MIN and MAX sentinels).
-/// U64 uses string sentinel for MIN (since 0 is valid); u64::MAX for MAX.
-/// Bool uses string sentinels for both MIN and MAX.
-/// DateTime columns don't have a missing sentinel (NULLs are excluded).
-fn is_null_group_key(key: &TantivyValue) -> bool {
-    match &key.0 {
-        PdbOwnedValue::Str(_) => is_string_null_sentinel(key),
-        PdbOwnedValue::I64(v) => *v == i64::MAX || *v == i64::MIN,
-        PdbOwnedValue::U64(v) => *v == u64::MAX,
-        PdbOwnedValue::F64(v) => *v == f64::MAX || *v == f64::MIN,
-        _ => false,
-    }
-}
-
-/// The NULL bucket of a key with a string sentinel. A real key of another type, such as a JSON
-/// number equal to `i64::MIN`, must not read as NULL here.
+/// True when a group key is the string sentinel Tantivy's terms aggregation puts on the bucket of
+/// rows whose column is NULL. Every SQL `GROUP BY` level gets a string sentinel, so a real number
+/// key, even `i64::MAX` or `f64::MIN`, never reads as NULL (#6627). Legacy DateTime columns get no
+/// sentinel: their NULL rows are left out.
 fn is_string_null_sentinel(key: &TantivyValue) -> bool {
     matches!(&key.0, PdbOwnedValue::Str(s) if s == NULL_SENTINEL_MIN || s == NULL_SENTINEL_MAX)
 }
@@ -2830,8 +2883,8 @@ unsafe fn group_key_to_datum(
     expected_typoid: pg_sys::Oid,
     original_typoid: pg_sys::Oid,
 ) -> Option<pg_sys::Datum> {
-    // Check if this is a NULL sentinel (handles both MIN and MAX sentinels).
-    if is_null_group_key(&key) {
+    // Check if this is the NULL sentinel (handles both MIN and MAX sentinels).
+    if is_string_null_sentinel(&key) {
         return None;
     }
 

@@ -33,8 +33,9 @@ use pgrx::{PgList, PgOid, pg_sys};
 pub struct GroupingColumn {
     pub field_name: String,
     pub original_type_oid: pg_sys::Oid,
-    /// True when the NULL bucket of this column is keyed by a string sentinel (text, bool and
-    /// JSON fields), as opposed to a number such as `i64::MAX`.
+    /// True for text, bool and JSON fields, whose `COUNT(key)` reads the bucket `doc_count`
+    /// (see `AggregateType::mark_group_key`). Every SQL `GROUP BY` level now keys its NULL bucket
+    /// by a string sentinel, numeric fields included, but those still count with a metric.
     #[serde(default)]
     pub string_null_sentinel: bool,
 }
